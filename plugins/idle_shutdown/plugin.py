@@ -54,6 +54,11 @@ WINDOWS = {
 HOME = os.path.expanduser('~')
 WB_PROJ_DIR = os.path.join(HOME, '.workbuddy', 'projects')
 QODER_PROJ_DIR = os.path.join(HOME, '.qoder', 'projects')
+# 豆包工作（DoubaoWork）的 Agent 会话工作区：agent 在跑时 trajectory.jsonl 每轮落盘，
+# 用它判活比看进程 CPU 更可靠；目录小（本机 6 会话 / 3.5MB）
+DB_SESS_DIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'DoubaoWork',
+                           'User Data', 'Default', '.doubaowork', 'agent_mode',
+                           'workspace', '.sessions')
 
 
 # ---------------------------------------------------------------- ctypes 结构
@@ -222,35 +227,27 @@ def _idle_seconds():
 
 
 def _iter_jsonl(base_dir, max_depth=4):
-    """只用 os.scandir 遍历会话文件：冻结运行时没有 glob 模块。"""
-    try:
-        with os.scandir(base_dir) as top:
-            for entry in top:
-                if entry.is_file() and entry.name.endswith('.jsonl'):
-                    yield entry.path
-                    continue
-                if not entry.is_dir(follow_symlinks=False) or max_depth < 2:
-                    continue
-                try:
-                    with os.scandir(entry.path) as second:
-                        for item in second:
-                            if item.is_file() and item.name.endswith('.jsonl'):
-                                yield item.path
-                            elif item.is_dir(follow_symlinks=False) and max_depth >= 3:
-                                try:
-                                    with os.scandir(item.path) as third:
-                                        for leaf in third:
-                                            if leaf.is_file() and leaf.name.endswith('.jsonl'):
-                                                yield leaf.path
-                                except OSError:
-                                    continue
-                except OSError:
-                    continue
-    except OSError:
-        return
+    """只用 os.scandir 遍历会话文件：冻结运行时没有 glob 模块。
+    豆包工作的 trajectory.jsonl 在 .sessions/<会话>/agents/<agent>/system/ 这层，
+    比 WorkBuddy/Qoder 深两级，所以改成有界递归（层数上限 max_depth，默认 6）。"""
+    stack = [(base_dir, 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file() and entry.name.endswith('.jsonl'):
+                            yield entry.path
+                        elif entry.is_dir(follow_symlinks=False) and depth + 1 < max_depth:
+                            stack.append((entry.path, depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
 
 
-def _activity_age(base_dir, max_depth=4):
+def _activity_age(base_dir, max_depth=6):
     """会话 jsonl 最近一次写入距今秒数；日志目录是心跳，刻意不看。"""
     if not base_dir or not os.path.isdir(base_dir):
         return None
@@ -268,6 +265,7 @@ def _sample_system(cfg):
     """一次完整判据采样。只由后台线程调用，可阻塞约 1.5 秒。"""
     watch_wb = bool(cfg.get('watch_workbuddy', True))
     watch_qoder = bool(cfg.get('watch_qoder', True))
+    watch_db = bool(cfg.get('watch_doubao', True))
     threshold = max(60.0, float(cfg.get('idle_min', 10) or 10) * 60.0)
     cpu_max = float(cfg.get('cpu_max', 8.0) or 8.0)
 
@@ -278,12 +276,19 @@ def _sample_system(cfg):
         q_cpu = _group_cpu_percent(('qoder.exe',))
     else:
         q_age, q_cpu = None, None
+    if watch_db:
+        db_age = _activity_age(DB_SESS_DIR)
+        db_cpu = _group_cpu_percent(('doubaowork.exe',))
+    else:
+        db_age, db_cpu = None, None
     idle = _idle_seconds() if bool(cfg.get('require_idle_input', True)) else None
 
     age_ok = ((wb_age is None) or (wb_age >= threshold)) and \
-             ((q_age is None) or (q_age >= threshold))
+             ((q_age is None) or (q_age >= threshold)) and \
+             ((db_age is None) or (db_age >= threshold))
     cpu_ok = ((wb_cpu is None) or (wb_cpu < cpu_max)) and \
-             ((q_cpu is None) or (q_cpu < cpu_max))
+             ((q_cpu is None) or (q_cpu < cpu_max)) and \
+             ((db_cpu is None) or (db_cpu < cpu_max))
     idle_ok = (idle is None) or (idle >= threshold)
 
     def fmt_age(value):
@@ -295,11 +300,14 @@ def _sample_system(cfg):
     detail = 'WB 活动 %s/CPU %s' % (fmt_age(wb_age), fmt_cpu(wb_cpu))
     if watch_qoder:
         detail += '｜Qoder 活动 %s/CPU %s' % (fmt_age(q_age), fmt_cpu(q_cpu))
+    if watch_db:
+        detail += '｜豆包工作 活动 %s/CPU %s' % (fmt_age(db_age), fmt_cpu(db_cpu))
     detail += '｜键鼠空闲 %s' % ('%.0fs' % idle if idle is not None else '未检查')
     return {'busy': not (age_ok and cpu_ok and idle_ok),
             'detail': detail,
             'wb_age': wb_age, 'wb_cpu': wb_cpu,
-            'q_age': q_age, 'q_cpu': q_cpu, 'idle': idle}
+            'q_age': q_age, 'q_cpu': q_cpu,
+            'db_age': db_age, 'db_cpu': db_cpu, 'idle': idle}
 
 
 # ---------------------------------------------------------------- 关机（后台线程）
@@ -435,11 +443,12 @@ class Plugin(WingmanPlugin):
             'require_idle_input': True,
             'watch_workbuddy': True,
             'watch_qoder': True,
+            'watch_doubao': True,
             'nas_shutdown': False,
             'dry_run': False,
             'legacy_stop_dir': DEFAULT_LEGACY_DIR,
             'nas_helper': DEFAULT_LEGACY_DIR + '/nas_poweroff.py',
-            'shutdown_reason': 'WorkBuddy/Qoder 任务已完成，按计划关机',
+            'shutdown_reason': 'WorkBuddy/Qoder/豆包工作 任务已完成，按计划关机',
         },
     }
 

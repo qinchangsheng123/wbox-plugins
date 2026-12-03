@@ -29,10 +29,16 @@ tkinter 不在其中；且 tkinter 主循环必须独占线程、与守护的单
 Win+D 不会最小化它；层级本身保证「不遮挡应用」。关闭则回顶层 + 始终置顶。
 """
 import ctypes
+import itertools
 import os
 import threading
 import time
 from ctypes import wintypes as wt
+
+# v1.7.1：窗口类名用进程内单调序号，绝不用 id(self)。CPython 会复用已释放
+# 对象的 id；一旦旧实例的窗口类还没注销（start 超时/建窗失败路径），新实例
+# 拿到同一个 id -> 注册同名类 -> RegisterClassExW 永久失败。单调序号不复用。
+_CLASS_SEQ = itertools.count(1)
 
 try:                       # 作为包模块被宿主 import
     from . import hud_metrics
@@ -426,7 +432,18 @@ class HudOverlay(object):
                 self._created.set()
                 return
             if self._stopping:
-                # start() 已超时放弃：窗口刚建好就自行销毁退出（finally 清理）
+                # start() 已超时放弃（v1.7.1 修复）：窗口刚建好时必须先
+                # DestroyWindow，否则 _teardown 的 UnregisterClassW 会因
+                # ERROR_CLASS_HAS_WINDOWS 失败，窗口类永久泄漏。旧代码只
+                # set 事件就 return，正是 RegisterClassExW 反复失败的根因。
+                hwnd = self._hwnd
+                if hwnd:
+                    try:
+                        self._u.DestroyWindow(hwnd)
+                    except Exception:
+                        pass
+                    with self._lock:
+                        self._hwnd = None
                 self._created.set()
                 return
             self._apply_prefs(prefs, initial=True)
@@ -618,22 +635,31 @@ class HudOverlay(object):
         interval_ms = max(200, int(self._interval))
         slow = dt_ms > max(40.0, interval_ms * 0.5)
         now = time.time()
-        if slow:
-            self._slow_events += 1
-            self._last_slow_ms = max(self._last_slow_ms or 0.0, dt_ms)
-            if now - self._last_slow_log > 60.0:
-                self._last_slow_log = now
-                self._emit('log', msg='桌面监控采样偏慢：单次 %.0fms（第 %d 次），'
-                                      '本轮退避 %.1fs'
-                           % (dt_ms, self._slow_events,
-                              min(dt_ms * 2.0 / 1000.0, 5.0)))
-            return min(dt_ms * 2.0 / 1000.0, 5.0)
-        if self._last_slow_ms is not None:
-            self._emit('log', msg='桌面监控采样恢复正常（最慢一次 %.0fms，'
-                                  '慢事件累计 %d 次）'
-                       % (self._last_slow_ms, self._slow_events))
-            self._last_slow_ms = None
-        return 0.0
+        # v1.7.2：slow 组诊断字段原先完全无锁写，而 status()/诊断读侧用
+        # _sample_lock —— 读写不同锁，快照会撕裂。统一纳入 _sample_lock
+        # （采样线程发布、窗口线程只读，和 _sample 组同一把锁）。
+        backoff = 0.0
+        log_msg = None
+        with self._sample_lock:
+            if slow:
+                self._slow_events += 1
+                self._last_slow_ms = max(self._last_slow_ms or 0.0, dt_ms)
+                if now - self._last_slow_log > 60.0:
+                    self._last_slow_log = now
+                    log_msg = ('桌面监控采样偏慢：单次 %.0fms（第 %d 次），'
+                               '本轮退避 %.1fs'
+                               % (dt_ms, self._slow_events,
+                                  min(dt_ms * 2.0 / 1000.0, 5.0)))
+                backoff = min(dt_ms * 2.0 / 1000.0, 5.0)
+            elif self._last_slow_ms is not None:
+                log_msg = ('桌面监控采样恢复正常（最慢一次 %.0fms，'
+                           '慢事件累计 %d 次）'
+                           % (self._last_slow_ms, self._slow_events))
+                self._last_slow_ms = None
+        # _emit 放锁外：诊断回调可能再进来读状态，持锁调用会自锁。
+        if log_msg is not None:
+            self._emit('log', msg=log_msg)
+        return backoff
 
     def _setup_api(self):
         # use_last_error=True：否则 ctypes.get_last_error() 恒 0，注册失败
@@ -784,7 +810,7 @@ class HudOverlay(object):
         self._wndproc_cb = WNDPROC(self._wndproc)
         # 类名带实例 id：同进程内旧实例（如 start 超时遗留的孤儿线程）
         # 还占着旧类名时，新实例仍能注册成功，不被 ERROR_CLASS_ALREADY_EXISTS 卡死。
-        self._class_name = 'WingmanDesktopHud_%d_%x' % (os.getpid(), id(self))
+        self._class_name = 'WingmanDesktopHud_%d_%d' % (os.getpid(), next(_CLASS_SEQ))
         hinst = k.GetModuleHandleW(None)
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
@@ -1532,21 +1558,28 @@ class HudOverlay(object):
         只读采样线程发布的结果，不在窗口线程里再调一次 PDH/ADL —— 那会变成
         「第二条线程碰同一组句柄」，正是 v1.6.1 要消除的重入。
         """
+        # v1.7.2：诊断字段按写入用的锁分组读取，两段分别取、互不嵌套。
+        # 采样发布组（含 slow）由采样线程在 _sample_lock 下写；
+        # 线程生命周期组（gen/state/restart）在 _lock 下写。旧代码混用
+        # _sample_lock 读 gen/state、且 slow 完全无锁读，快照会撕裂。
         with self._sample_lock:
             sample_ms = self._sample_ms
             meta = dict(self._sample_meta or {})
             backend = list(self._backend_lines)
             sample_at = self._sample_at
+            slow_events = self._slow_events
+        with self._lock:
             gen = self._worker_gen
             state = self._sampler_state
+            restart_pending = self._restart_pending
         age = (time.time() - sample_at) if sample_at else -1.0
         lines = [
             'hud running=%s paused=%s worker=%s gen=%d state=%s interval=%dms '
             'sample_ms=%.1f slow=%d stale=%s restart_pending=%s'
             % (self.is_running(), self._paused,
                bool(self._worker is not None and self._worker.is_alive()),
-               gen, state, self._interval, sample_ms, self._slow_events,
-               ('%.1fs' % age) if age >= 0 else 'n/a', self._restart_pending),
+               gen, state, self._interval, sample_ms, slow_events,
+               ('%.1fs' % age) if age >= 0 else 'n/a', restart_pending),
         ]
         if meta.get('reason'):
             lines.append('hud gpu_reason=%s target=%s(%s) err=%s'
@@ -1561,13 +1594,17 @@ class HudOverlay(object):
 
     def status(self):
         """给插件自检用的结构化快照（不建窗口也能读）。"""
+        # v1.7.2：与 _diagnostics_lines 一致——按写入锁分组取快照，互不嵌套。
         with self._sample_lock:
             sample = dict(self._sample or {})
             sample_ms = self._sample_ms
             sample_at = self._sample_at
             meta = dict(self._sample_meta or {})
+            slow_events = self._slow_events
+        with self._lock:
             state = self._sampler_state
             gen = self._worker_gen
+            restart_pending = self._restart_pending
         age_ms = int((time.time() - sample_at) * 1000) if sample_at else -1
         stale_after = max(3000, int(self._interval) * 3)
         return {
@@ -1575,12 +1612,12 @@ class HudOverlay(object):
             'paused': self._paused,
             'interval_ms': self._interval,
             'sample_ms': round(sample_ms, 2) if sample_ms else 0.0,
-            'slow_events': self._slow_events,
+            'slow_events': slow_events,
             'worker_alive': bool(self._worker is not None
                                  and self._worker.is_alive()),
             'worker_gen': gen,
             'sampler_state': state,
-            'restart_pending': self._restart_pending,
+            'restart_pending': restart_pending,
             'sample_age_ms': age_ms,
             'stale': bool(age_ms < 0 or age_ms > stale_after),
             'gpu_reason': meta.get('reason') or '',

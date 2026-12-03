@@ -146,13 +146,22 @@ class Plugin(WingmanPlugin):
                 self.close_noted = True
             return
         self.close_noted = False
+        # v1.2.1 修复：close_at 一旦设下就不再重置，到点才关闭。
+        # 旧代码每轮 `now >= close_at` 都重设 close_at = now+delay，而内核
+        # retry_close 把 grace_until 也推到 now+delay（同一基准）-> 无限申请、
+        # 游戏加加永不关闭。resume/on_session_start 会把 close_at 清 0 取消。
         now = getattr(tick, 'now', time.time())
-        if self.close_delay > 0 and now >= self.close_at:
-            self.close_at = now + self.close_delay
-            self.ctx.retry_close(self.close_delay)
-            self.ctx.log('游戏已退出，%d 秒后关闭游戏加加（现在重新打开游戏可取消）'
-                         % int(self.close_delay))
-            return
+        if self.close_delay > 0:
+            if not self.close_at:
+                self.close_at = now + self.close_delay
+                self.ctx.retry_close(self.close_delay)
+                self.ctx.log('游戏已退出，%d 秒后关闭游戏加加（现在重新打开游戏可取消）'
+                             % int(self.close_delay))
+                return
+            if now < self.close_at:
+                self.ctx.retry_close(max(0.2, self.close_at - now))
+                return
+            # 到点，真正关闭。
         self.close_owned(procs)
         self.pending_close = False
 

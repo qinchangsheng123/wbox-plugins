@@ -188,14 +188,26 @@ class Plugin(WingmanPlugin):
                 self.close_noted = True
             return
         self.close_noted = False
-        # 可配置倒计时：先申请一次延迟，期间回到游戏会自动取消（见 resume）。
+        # 可配置倒计时（v2.2.2 修复）：close_at 一旦设下就不再重置，直到倒计时
+        # 真正到点才关闭。旧代码每轮 `now >= close_at` 都重设 close_at = now+delay，
+        # 而内核 retry_close 把 grace_until 也推到 now+delay（同一基准），于是每次
+        # 到点都再次成立 -> 无限申请、小飞机永不关闭。resume/on_session_start 会
+        # 把 close_at 清 0 取消倒计时。
         now = getattr(tick, 'now', time.time())
-        if self.close_delay > 0 and now >= self.close_at:
-            self.close_at = now + self.close_delay
-            self.ctx.retry_close(self.close_delay)
-            self.ctx.log('游戏已退出，%d 秒后关闭小飞机（现在重新打开游戏可取消）'
-                         % int(self.close_delay))
-            return
+        if self.close_delay > 0:
+            if not self.close_at:
+                # 首次进入：只申请一次倒计时。
+                self.close_at = now + self.close_delay
+                self.ctx.retry_close(self.close_delay)
+                self.ctx.log('游戏已退出，%d 秒后关闭小飞机（现在重新打开游戏可取消）'
+                             % int(self.close_delay))
+                return
+            if now < self.close_at:
+                # 已申请、还没到点（内核可能提前重发 close）：续上剩余秒数，
+                # 绝不再重置 close_at，否则同样陷入无限申请。
+                self.ctx.retry_close(max(0.2, self.close_at - now))
+                return
+            # now >= close_at 且已申请过：到点，真正关闭。
         self.close_owned(procs)
 
     def on_tick(self, tick):

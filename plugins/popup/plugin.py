@@ -123,12 +123,18 @@ class Plugin(WingmanPlugin):
     # ---------------------------------------------------------------- 会话
     def on_session_start(self, tick):
         """新会话：清本局提前拦截计数（v1 1176-1177）。"""
+        # 清掉上一局 grace 登记的快节拍，避免新会话从旧的 until 空转。
+        self.ctx.cancel_fast_poll()
         if self.guard is None:
             return
         self.guard.begin_session()
 
     def on_session_resume(self, tick):
         """闪断恢复：取消监视，别把还在玩的人的窗口当弹窗（v1 1165-1167）。"""
+        # v2.1.1：必须同时撤销 on_session_grace 登记的快节拍。旧实现只清
+        # guard.armed，快节拍仍空转到 until（最长 watch_sec=300s）——玩家已经
+        # 回到游戏，守护却还每 0.4s 空扫。
+        self.ctx.cancel_fast_poll()
         if self.guard is None:
             return
         if self.guard.armed:

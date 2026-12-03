@@ -1,7 +1,7 @@
 {
   "id": "afterburner",
   "name": "小飞机联动",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "api": 1,
   "icon": "plane",
   "order": 10,

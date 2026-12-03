@@ -239,8 +239,11 @@ _PROCESS_TERMINATE = 0x0001
 def _open_proc(pid):
     """打开用于「等待 + 校验身份 + 结束」的句柄；失败返回 None（受保护进程等）。"""
     try:
+        # v2.0.1：TerminateProcess 需要 PROCESS_TERMINATE 权限。旧代码只申请
+        # SYNCHRONIZE|QUERY_LIMITED，句柄没有终止权 -> TerminateProcess 恒失败，
+        # 每次都回退 taskkill（按 PID 杀，反而丢掉了句柄钉住进程对象的 PID 复用保护）。
         h = _k32().OpenProcess(
-            _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION,
+            _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE,
             False, int(pid))
         return h or None
     except Exception:
@@ -474,9 +477,3 @@ def close_processes(ctx, core, targets, close_wait, force_close):
             except Exception:
                 pass
     return result
-
-
-def close_one(ctx, core, pid, name, close_wait, force_close):
-    """单目标关闭：语义与 close_processes 一致，返回 verdict 字符串。"""
-    return close_processes(ctx, core, [(pid, name)],
-                           close_wait, force_close).get(int(pid), 'gone')

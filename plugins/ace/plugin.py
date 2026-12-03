@@ -48,6 +48,12 @@ class Plugin(WingmanPlugin):
         self.throttle_retry = {}       # pid -> 下次允许重试的时刻
         self.update_block_noted = False
         self.priv_noted = False
+        # ---- v2.2.1 崩溃恢复：被限速 pid 的落盘快照 ----
+        # 守护致命退出（guard_crash.log 里确有）不会走 on_exit，进程会永久停在
+        # IDLE 优先级。限速成功即落盘，on_load 读回，下一帧校验身份后还原。
+        self._recovery_key = 'ace_throttled_recovery'
+        self._pending_recovery = {}       # pid(int) -> name
+        self._recovery_done = False
         # ---- v2.2.0 决策解释（审查项 4）----
         # 每一轮判定都留一条：为什么清 / 为什么跳过、闸门当时的值、目标身份。
         # 只保留最近 20 条并落盘，自检与诊断包直接读。
@@ -223,7 +229,67 @@ class Plugin(WingmanPlugin):
                       '（DryRun 只判定不动手）' if ac.get('dry_run') else ''))
 
     def on_load(self):
-        pass
+        """读取上一次崩溃遗留的限速快照（v2.2.1）。
+
+        只读入内存，实际还原推迟到 tick_throttle 拿到进程表后做——那里能
+        校验 pid 是否仍是当时那个 ACE 进程（PID 复用保护）。
+        """
+        try:
+            rec = self.ctx.read_state(self._recovery_key, None)
+        except Exception:
+            rec = None
+        if not isinstance(rec, dict):
+            return
+        items = rec.get('items')
+        if not isinstance(items, list):
+            return
+        recovered = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            try:
+                pid = int(it.get('pid'))
+            except (TypeError, ValueError):
+                continue
+            name = str(it.get('name') or '')
+            if pid > 0 and name:
+                recovered[pid] = name
+        if recovered:
+            self._pending_recovery = recovered
+            self.ctx.log('ACE 限速崩溃恢复：发现 %d 个上次遗留的低优先级进程，'
+                         '将在下一轮校验身份后还原' % len(recovered))
+
+    def _persist_throttled(self):
+        """把当前被限速的 pid 快照落盘；异常静默（落盘不该影响限速主流程）。"""
+        try:
+            items = [{'pid': int(pid), 'name': str(name or ''),
+                      'at': time.time()}
+                     for pid, name in self.throttled_names.items()
+                     if pid in self.throttled]
+            self.ctx.write_state(self._recovery_key,
+                                 {'version': 1, 'items': items})
+        except Exception:
+            pass
+
+    def _apply_recovery(self, procs):
+        """校验上次遗留 pid 的身份仍在，还原后清空恢复队列。"""
+        if not self._pending_recovery:
+            return
+        core = self._core()
+        for pid, name in list(self._pending_recovery.items()):
+            # pid 不在进程表 / 名字变了 -> 进程已退出或 PID 被复用，不碰。
+            if pid not in procs or procs.get(pid) != name:
+                self._pending_recovery.pop(pid, None)
+                continue
+            try:
+                core.restore_process(pid)
+                self.ctx.log('ACE 限速崩溃恢复：已还原 %s (pid %d) 的优先级'
+                             % (name, pid))
+            except Exception as e:
+                self.ctx.log('ACE 限速崩溃恢复：还原 pid %d 失败: %r' % (pid, e))
+            self._pending_recovery.pop(pid, None)
+        if not self._pending_recovery:
+            self._persist_throttled()
 
     # ---------------------------------------------------------------- 会话
     def on_session_start(self, tick):
@@ -231,6 +297,9 @@ class Plugin(WingmanPlugin):
         self.ace_touched = False
         self.restore_noted = False
         self.update_block_noted = False
+        # v2.2.1：每局重置提权失败标记，让 SeDebugPrivilege 有新机会自愈
+        # （旧代码 priv_noted 一旦置位整个进程生命周期都不再尝试提权）。
+        self.priv_noted = False
 
     def on_session_resume(self, tick):
         """闪断恢复：取消排队中的清理（v1 1162-1164）。"""
@@ -254,6 +323,8 @@ class Plugin(WingmanPlugin):
             except Exception as e:
                 self.ctx.log('还原 pid %d 失败: %r' % (pid, e))
         self.throttled.clear()
+        self.throttled_names.clear()
+        self._persist_throttled()   # 正常退出：清空恢复快照
         self.ctx.log('守护退出，已还原 %d 个 ACE 进程的优先级' % done)
 
     def on_tick(self, tick):
@@ -398,6 +469,7 @@ class Plugin(WingmanPlugin):
                 done.append('%s#%d' % (name, pid))
         self.throttled.clear()
         self.throttled_names.clear()
+        self._persist_throttled()   # 已还原：同步清空落盘快照
         if done:
             self.ctx.log('还原明细：%s' % ', '.join(done))
         if failed:
@@ -412,6 +484,8 @@ class Plugin(WingmanPlugin):
         更新期（sguardupdate64 等在跑）一律不动手 —— 与 ACE 清理的闸门 2 同源。
         """
         core = self._core()
+        # 崩溃恢复优先：先还原上次遗留的低优先级进程（校验身份后）。
+        self._apply_recovery(procs)
         th = self.throttle_cfg()
         if not th.get('enabled'):
             if self.throttled:
@@ -464,9 +538,12 @@ class Plugin(WingmanPlugin):
             self.throttle_tried.discard(pid)
         for pid in [p for p in self.throttle_retry if p not in procs]:
             self.throttle_retry.pop(pid, None)
+        n_before = len(self.throttled)
         self.throttled &= set(procs)
         self.throttled_names = dict((p, n) for p, n in self.throttled_names.items()
                                     if p in self.throttled)
+        if len(self.throttled) != n_before:
+            self._persist_throttled()   # 有 ACE 进程退出，快照同步收窄
 
         targets = self.throttle_targets()
         delay = float(th.get('delay_sec', 20))
@@ -494,6 +571,7 @@ class Plugin(WingmanPlugin):
                 self.throttle_retry.pop(pid, None)
                 self.throttled.add(pid)
                 self.throttled_names[pid] = name
+                self._persist_throttled()   # 崩溃恢复：立即落盘
                 _, shown = core.priority_class(pid)
                 io_now = core.io_priority(pid)
                 self.ctx.log('ACE 限速: %s (pid %d) → %s（读回 CPU=%s，磁盘IO=%s）' %

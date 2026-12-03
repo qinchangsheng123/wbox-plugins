@@ -147,6 +147,8 @@ class Plugin(WBOXPlugin):
         self._wndproc_ref = None    # 持有回调引用，防止被 GC
         self._retry_at = 0.0        # 监听线程失败后的重试节流
         self._clean_evt = None      # 本轮关机的清理完成事件
+        self._clean_epoch = 0       # v1.1.3：关机代次。取消时 +1，让在飞的
+                                    # 清理线程识别自己已过期、不落盘不发事件。
         self._lock = threading.Lock()
 
     # ---------------------------------------------------------------- 配置
@@ -310,6 +312,10 @@ class Plugin(WBOXPlugin):
                     self._release_block(hwnd)
                     with self._lock:
                         self._clean_evt = None
+                        # v1.1.3：递增代次，让在飞的清理线程识别自己已过期。
+                        # 旧代码只清 _clean_evt，worker 仍会落盘 + 发 CLEAN_OK
+                        # 事件——注释说"记录作废"却根本没作废。
+                        self._clean_epoch += 1
                     self.ctx.log('系统关机被取消，已放行')
                 return 0
             if msg == WM_APP_RELEASE:
@@ -347,9 +353,10 @@ class Plugin(WBOXPlugin):
                 return self._clean_evt
             evt = threading.Event()
             self._clean_evt = evt
+            epoch = self._clean_epoch
         self.ctx.log('收到%s通知，开始清空回收站'
                      % ('注销' if logoff else '关机/重启'))
-        self.ctx.spawn(self._clean_worker, evt, logoff, self._hwnd,
+        self.ctx.spawn(self._clean_worker, evt, logoff, self._hwnd, epoch,
                        name='bin-empty')
         return evt
 
@@ -368,10 +375,27 @@ class Plugin(WBOXPlugin):
                      % self.max_wait_sec)
         self.ctx.spawn(self._release_worker, hwnd, evt, name='bin-release')
 
-    def _clean_worker(self, evt, logoff, hwnd):
+    def _clean_worker(self, evt, logoff, hwnd, epoch):
+        # v1.1.3：清空回收站是不可逆操作。取消关机时 epoch 递增，在飞线程
+        # 必须立刻停手——既不能落盘/发事件（把"已作废"结果写成 last_clean
+        # 并触发 CLEAN_OK），也不能在取消后才真的去清空回收站（用户取消了
+        # 就可能还要用里面的东西）。检查必须在 empty_recycle_bin 之前。
+        with self._lock:
+            stale = (epoch != self._clean_epoch)
+        if stale:
+            self.ctx.log('关机已取消，本轮回收站清理作废（不落盘、不发事件）')
+            evt.set()
+            return
+
         t0 = time.time()
         n, size = query_recycle_bin()
         hr = empty_recycle_bin()
+        # 查询/清空期间也可能收到取消，落盘前再校验一次。
+        with self._lock:
+            if epoch != self._clean_epoch:
+                self.ctx.log('关机在清理途中被取消，本轮结果作废')
+                evt.set()
+                return
         dur_ms = int((time.time() - t0) * 1000)
         ok = (hr == 0)
         # 回收站本来就是空的时候 SHEmptyRecycleBinW 返回 E_UNEXPECTED

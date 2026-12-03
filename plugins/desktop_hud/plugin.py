@@ -24,6 +24,7 @@ CPU / GPU / 显存 / 内存 占用，可选 CPU / GPU 频率；每一项都有�
 import os
 import sys
 import threading
+import time
 
 from plugin_api import WingmanPlugin, deep_merge
 
@@ -64,6 +65,11 @@ class Plugin(WingmanPlugin):
         self._overlay = None
         self._last_visible = None
         self._last_paused = None
+        # v1.7.1：窗口创建失败退避。连续失败按 30s/2min/10min 递增，
+        # 避免桌面会话不可用（RDP 断开、非交互会话）时每 30s 无限重试刷日志。
+        self._fail_streak = 0
+        self._fail_next = 0.0
+        self._fail_backoffs = (30.0, 120.0, 600.0)
 
     # ---------------------------------------------------------------- 偏好
     def _effective(self):
@@ -137,6 +143,9 @@ class Plugin(WingmanPlugin):
             # 填上，旧键 refresh_sec 就再也搬不进来了。
             base = deep_merge(base, self._migrate_prefs(dict(seg)))
         self.prefs_base = base
+        # 配置变更（用户改了显示开关/位置）应立刻重试建窗，不受失败退避阻塞。
+        self._fail_streak = 0
+        self._fail_next = 0.0
         self._sync_overlay()
 
     def on_load(self):
@@ -155,13 +164,27 @@ class Plugin(WingmanPlugin):
         """按总开关 / 用户隐藏决定悬浮窗存在与否，并推送当前偏好。"""
         want = self.enabled and not self._state.get('hidden')
         if want and self._overlay is None:
+            # v1.7.1：退避熔断——桌面会话持续不可用时不再每 tick 重建窗口。
+            now = time.time()
+            if now < self._fail_next:
+                return
             self._overlay = hud_overlay.HudOverlay(request_cb=self._on_request)
             ok = self._overlay.start(prefs=self._effective(), visible=True,
                                      timeout=2.0)
             if not ok:
-                self.ctx.log('悬浮窗创建失败（桌面会话不可用？），本插件暂不显示')
                 self._overlay = None
+                self._fail_streak += 1
+                delay = self._fail_backoffs[min(self._fail_streak - 1,
+                                                len(self._fail_backoffs) - 1)]
+                self._fail_next = now + delay
+                # 只在进入新档位时记日志，避免每 30s 刷一条。
+                if self._fail_streak <= len(self._fail_backoffs):
+                    self.ctx.log('悬浮窗创建失败（桌面会话不可用？），%.0f 秒后重试'
+                                 % delay)
                 return
+            # 建窗成功：重置退避
+            self._fail_streak = 0
+            self._fail_next = 0.0
             self._last_visible = True
             self.ctx.log('桌面监控悬浮窗已启动')
         elif not want and self._overlay is not None:
